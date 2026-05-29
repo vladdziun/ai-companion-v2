@@ -1,0 +1,15 @@
+/* App.css - Global styles for AI Companion */
+@import './theme/theme.css';
+
+.App {
+  text-align: center;
+  min-height: 100vh;
+  background: var(--gradient-background);
+  color: var(--text-secondary);
+  font-family: var(--font-primary);
+}
+
+html, body, #root, .App {
+  height: 100%;
+  background: var(--gradient-background);
+}

@@ -1,0 +1,136 @@
+/* UserEntry.css */
+@import '../theme/theme.css';
+
+.user-entry-container {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--gradient-background);
+  padding: var(--spacing-xl);
+}
+
+.user-entry-card {
+  max-width: 380px;
+  width: 100%;
+  text-align: center;
+}
+
+.welcome-header {
+  margin-bottom: 40px;
+}
+
+.welcome-header .subtitle {
+  font-size: 0.85rem;
+  color: rgba(255, 255, 255, 0.35);
+  margin-bottom: 8px;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+}
+
+.welcome-header h1 {
+  font-size: 2.2rem;
+  font-weight: 700;
+  color: #fff;
+  letter-spacing: -0.5px;
+}
+
+.user-entry-form {
+  margin-bottom: 40px;
+}
+
+.user-entry-form .input-group {
+  margin-bottom: 16px;
+  text-align: left;
+}
+
+.user-entry-form .input-group input {
+  width: 100%;
+  padding: 14px 16px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+  font-size: 0.95rem;
+  background: rgba(255, 255, 255, 0.04);
+  color: #fff;
+  box-sizing: border-box;
+  transition: all 0.2s ease;
+  outline: none;
+}
+
+.user-entry-form .input-group input:focus {
+  border-color: rgba(157, 124, 192, 0.5);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.user-entry-form .input-group input::placeholder {
+  color: rgba(255, 255, 255, 0.25);
+}
+
+.user-entry-form .input-group input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.error-message {
+  font-size: 0.8rem;
+  color: #ff6b6b;
+  margin-bottom: 16px;
+  text-align: left;
+}
+
+.continue-button {
+  width: 100%;
+  padding: 14px;
+  background: linear-gradient(135deg, rgba(157, 124, 192, 0.9), rgba(130, 100, 170, 0.9));
+  color: #fff;
+  border: none;
+  border-radius: 12px;
+  font-size: 0.95rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.25s ease;
+}
+
+.continue-button:hover:not(:disabled) {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 24px rgba(157, 124, 192, 0.3);
+}
+
+.continue-button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.features-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: center;
+}
+
+.feature {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: rgba(255, 255, 255, 0.3);
+  font-size: 0.8rem;
+  letter-spacing: 0.2px;
+}
+
+.feature-dot {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: rgba(157, 124, 192, 0.5);
+  flex-shrink: 0;
+}
+
+@media (max-width: 480px) {
+  .user-entry-card {
+    padding: 0 16px;
+  }
+  
+  .welcome-header h1 {
+    font-size: 1.8rem;
+  }
+}
