@@ -86,10 +86,10 @@ async def test_facts_summaries_and_relationship(db):
     summaries = await database.get_summaries(uid, cid)
     assert "music" in summaries and "1..10" in summaries
 
-    level = await database.bump_intimacy(uid, cid, delta=5)
-    assert level == 0  # below first threshold (10)
-    level = await database.bump_intimacy(uid, cid, delta=20)
-    assert level >= 1
+    level = await database.bump_intimacy(uid, cid, delta=2)
+    assert level == 0  # score=2, below first threshold (3)
+    level = await database.bump_intimacy(uid, cid, delta=10)
+    assert level >= 2  # score=12, well past tier 2 (>=10)
 
 
 @pytest.mark.asyncio

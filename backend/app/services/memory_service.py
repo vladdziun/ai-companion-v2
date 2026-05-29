@@ -78,6 +78,7 @@ async def extract_facts(user_id: str, character_id: str) -> None:
         )
         raw = await llm_service.call_ollama(
             [{"role": "user", "content": prompt}],
+            _label="extract_facts",
             temperature=0.2,
             num_predict=400,
         )
@@ -124,6 +125,7 @@ async def summarize_old_messages(user_id: str, character_id: str) -> None:
         )
         summary = await llm_service.call_ollama(
             [{"role": "user", "content": prompt}],
+            _label="summarize_old_messages",
             temperature=0.3,
             num_predict=220,
         )
