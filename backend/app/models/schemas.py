@@ -18,6 +18,7 @@ class CharacterBase(BaseModel):
     speaking_style: str
     nsfw_style: str
     image_prompt_base: str
+    scene: Optional[str] = None
 
 
 class CharacterCreate(CharacterBase):
@@ -33,6 +34,7 @@ class CharacterUpdate(BaseModel):
     speaking_style: Optional[str] = None
     nsfw_style: Optional[str] = None
     image_prompt_base: Optional[str] = None
+    scene: Optional[str] = None
 
 
 class Character(CharacterBase):

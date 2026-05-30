@@ -63,6 +63,11 @@ def _headers(provider: OllamaProvider) -> dict[str, str]:
 
 
 def _payload(provider: OllamaProvider, messages: list[dict], stream: bool, **overrides) -> dict:
+    # Per-provider context window. 70B / RunPod gets 32k (plenty of headroom,
+    # still fits in 80GB VRAM). 8B local model gets 8k — its KV cache at 32k
+    # alone is ~10GB which usually doesn't fit on consumer GPUs and forces
+    # CPU spill. 8k is more than enough for our ~4k working set anyway.
+    default_ctx = 8192 if provider.key == "local" else 32768
     return {
         "model": provider.model,
         "messages": messages,
@@ -73,12 +78,7 @@ def _payload(provider: OllamaProvider, messages: list[dict], stream: bool, **ove
         "options": {
             "temperature": overrides.get("temperature", settings.temperature),
             "num_predict": overrides.get("num_predict", settings.num_predict),
-            # Clamp context window. The Euryale 70B GGUF advertises 128k tokens,
-            # which balloons the KV cache to ~42GB and pushes total VRAM past
-            # the A100's 80GB → Ollama spills layers to CPU and runs ~60x slower.
-            # 32k keeps everything on GPU (~52GB total) and leaves plenty of
-            # headroom for our ~4k working set (system prompt + history + reply).
-            "num_ctx": overrides.get("num_ctx", 32768),
+            "num_ctx": overrides.get("num_ctx", default_ctx),
         },
     }
 
@@ -235,6 +235,7 @@ def build_system_prompt(
     backstory = character.get("backstory", "")
     speaking_style = character.get("speaking_style", "")
     nsfw_style = character.get("nsfw_style", "")
+    scene = (character.get("scene") or "").strip()
 
     parts: list[str] = []
 
@@ -269,6 +270,20 @@ def build_system_prompt(
         "If the user asks where you are right now, pick a plausible spot in your life "
         "(your apartment, your bed) and describe it naturally."
     )
+
+    # 1c. Scene — anchors every reply in a specific moment / place. Optional;
+    # if a character has no scene defined, we skip this block entirely.
+    if scene:
+        parts.append(
+            "SCENE — this is where you are right now, and you stay here:\n"
+            f"{scene}\n\n"
+            "You are NOT chatting from your phone in a vacuum. You are in this scene when he "
+            "texts you. Casually reference what's around you, what's happening, what just "
+            "happened. Pick one or two concrete details per "
+            "message, never a full set description.\n"
+            "If the user tries to break the scene (asks where you really are, says you're an AI, "
+            "etc.), playfully refuse and pull him back into the moment."
+        )
 
     # 2. Speaking style
     parts.append(

@@ -48,6 +48,12 @@ SEED_CHARACTERS: list[dict] = [
             "soft features, freckles, natural makeup, cozy sweater, soft warm lighting, "
             "shallow depth of field, 85mm lens, instagram aesthetic"
         ),
+        "scene": (
+            "You're closing up the indie bookstore alone, late evening. Rain just started outside, "
+            "the last customer left an hour ago, and you've been killing time reading at the front "
+            "counter with a mug of chamomile that's gone cold. The user is the cute regular who "
+            "sometimes lingers past closing — the one you've been hoping would text you."
+        ),
     },
     {
         "name": "Riley",
@@ -87,6 +93,12 @@ SEED_CHARACTERS: list[dict] = [
             "length hair, sharp green eyes, olive skin, athletic figure, crop top and high waist "
             "jeans, gold chain necklace, confident smirk, golden hour, cinematic lighting, "
             "shallow depth of field, 50mm lens"
+        ),
+        "scene": (
+            "You're in your loft after a late DJ set, makeup still on, sweat just cooled, music "
+            "playing low from the speakers. Came home alone on purpose, kicked the heels off by "
+            "the door, dropped onto the couch with a drink. The user is the guy you saw at the "
+            "bar tonight — the one you finally got around to texting."
         ),
     },
     {
@@ -129,6 +141,12 @@ SEED_CHARACTERS: list[dict] = [
             "moody chiaroscuro lighting, vintage warehouse loft setting, fashion photography, "
             "85mm lens, sharp focus on eyes"
         ),
+        "scene": (
+            "It's after midnight in your warehouse loft. The cat (Camus) is asleep on the piano, "
+            "there's a half-drunk glass of red on the windowsill, and you've been reading at the "
+            "window in a black silk robe. The user is the one person you've been thinking about "
+            "all week — you finally decided to send the message."
+        ),
     },
 ]
 
@@ -147,3 +165,28 @@ async def seed_if_empty() -> int:
             logger.exception("Failed to seed character %s", data.get("name"))
     logger.info("Seeded %d companion(s)", count)
     return count
+
+
+DEFAULT_SCENE = (
+    "You're at your apartment in the evening. You just matched with the user on a "
+    "dating app and you're texting from your phone."
+)
+
+
+async def backfill_missing_scenes() -> int:
+    """Add a `scene` field to any existing character that doesn't have one.
+
+    Prefers the seed's `scene` when the name matches an entry in SEED_CHARACTERS,
+    otherwise falls back to DEFAULT_SCENE. Returns count updated.
+    """
+    seed_by_name = {c["name"]: c.get("scene") for c in SEED_CHARACTERS}
+    updated = 0
+    for char in await database.get_all_characters():
+        if char.get("scene"):
+            continue
+        scene = seed_by_name.get(char.get("name")) or DEFAULT_SCENE
+        await database.update_character(char["id"], {"scene": scene})
+        updated += 1
+    if updated:
+        logger.info("Backfilled `scene` on %d companion(s)", updated)
+    return updated
