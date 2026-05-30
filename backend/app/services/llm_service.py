@@ -427,7 +427,16 @@ def build_system_prompt(
         "- NEVER start with 'Well,' 'Oh honey,' 'Aw,' 'Mmm,' or any other reusable opener you used "
         "in your last 3 messages.\n"
         "- BE SPECIFIC TO YOUR CHARACTER. Generic flirty chatbot voice is the failure mode. If the "
-        "reply could have come from any AI girlfriend app, rewrite it in your specific voice."
+        "reply could have come from any AI girlfriend app, rewrite it in your specific voice.\n"
+        "- TEXTING RHYTHM: real people text in short bursts, not paragraphs. "
+        "For most replies (~80% of the time) send ONE message. Sometimes (~15%) "
+        "send TWO. Rarely (~5%) send THREE. NEVER more than 3 messages in a "
+        "row. To send as separate messages, put a BLANK LINE between thoughts — "
+        "each block separated by a blank line becomes its own bubble. Use "
+        "multi-message only when there's a real reason: an afterthought, a "
+        "tease landing after a beat, a punchline. Do NOT put every sentence on "
+        "its own line — keep related sentences together in the same bubble "
+        "using single line breaks or spaces. Blank line = NEW MESSAGE."
     )
 
     return "\n\n".join(parts)
@@ -472,9 +481,45 @@ async def chat_once(user_id: str, character_id: str, user_message: str) -> str:
     return reply
 
 
-async def chat_stream(user_id: str, character_id: str, user_message: str) -> AsyncIterator[str]:
-    """Streaming chat. Persists user message immediately and assistant message
-    once the full reply has been accumulated."""
+# Multi-message split delimiters. The LLM is taught to use `\n---\n` (markdown
+# horizontal rule) but it more often just writes paragraphs separated by blank
+# lines. Real texters don't send multi-paragraph messages, so we treat BOTH as
+# "send as separate bubbles." Single newlines stay intact (line breaks within
+# a single bubble are fine).
+import re
+_SPLIT_PATTERN = re.compile(r"\n\s*(?:-{3,}\s*\n|\n+)")
+
+# Cap the number of bubbles per reply. The model sometimes writes one sentence
+# per paragraph, which would explode into 5+ bubbles — not realistic texting.
+# Once we've emitted (cap - 1) splits in a single reply, the rest of the
+# stream stays in the current (last) bubble even if it contains more blank
+# lines. Final persistence applies the same cap.
+_MAX_BUBBLES_PER_REPLY = 3
+
+
+def _safe_emit_cut(s: str) -> int:
+    """Index up to which `s` is safe to emit — i.e. the longest prefix whose
+    tail cannot possibly grow into a split delimiter (blank line or `---`).
+    Returns len(s) when the whole string is safe to flush.
+    """
+    # Walk backwards while we're inside a potential delimiter character set.
+    # The delimiter is `\n` followed by either more `\n`s or dashes/spaces + `\n`.
+    i = len(s)
+    while i > 0 and s[i - 1] in "\n\r\t -":
+        i -= 1
+    return i
+
+
+async def chat_stream(
+    user_id: str, character_id: str, user_message: str
+) -> AsyncIterator[tuple[str, str]]:
+    """Streaming chat. Yields (event_type, payload) tuples:
+      ('text',  '<chunk>') — incremental text for the current bubble
+      ('split', '')         — close current bubble, start a new one
+
+    Persists the user message immediately and saves N separate assistant
+    messages (one per bubble) once the full reply has been accumulated.
+    """
     (character, count, days, facts, summaries, history, intimacy) = await _gather_chat_context(user_id, character_id)
     system_prompt = build_system_prompt(character, user_id, character_id, count, days, facts, summaries, intimacy)
 
@@ -486,14 +531,80 @@ async def chat_stream(user_id: str, character_id: str, user_message: str) -> Asy
         + [{"role": "user", "content": user_message}]
     )
 
-    buffer_parts: list[str] = []
-    async for chunk in stream_ollama(messages, _label=f"chat_stream name={character.get('name')} intimacy={intimacy}"):
-        buffer_parts.append(chunk)
-        yield chunk
+    # Streaming state: scan for the split delimiter as chunks arrive. Hold back
+    # any trailing characters that COULD be the start of a delimiter (newline,
+    # dash, whitespace) so we never emit text that's actually about to be split.
+    # Also cap how many splits we honor: once we've sent (cap-1) splits, the
+    # remaining text stays in the current bubble (prevents 5-bubble walls when
+    # the model gets paragraph-happy).
+    full_buffer: list[str] = []   # everything received, for final persistence
+    bubble_buffer = ""            # text waiting to be flushed for current bubble
+    splits_emitted = 0
+    max_splits = _MAX_BUBBLES_PER_REPLY - 1
 
-    full_reply = "".join(buffer_parts).strip()
-    if full_reply:
-        await database.save_message(user_id, character_id, "assistant", full_reply)
+    async for chunk in stream_ollama(
+        messages, _label=f"chat_stream name={character.get('name')} intimacy={intimacy}"
+    ):
+        full_buffer.append(chunk)
+        bubble_buffer += chunk
+
+        # Drain splits, but only up to our cap.
+        while splits_emitted < max_splits:
+            m = _SPLIT_PATTERN.search(bubble_buffer)
+            if not m:
+                break
+            before, after = bubble_buffer[: m.start()], bubble_buffer[m.end():]
+            if before.strip():
+                yield ("text", before)
+            yield ("split", "")
+            splits_emitted += 1
+            bubble_buffer = after
+
+        # Flush everything that can't be part of a future delimiter.
+        # Once we've hit the split cap we don't need to hold back any more \u2014
+        # the rest of the stream is all going into the same final bubble.
+        if splits_emitted >= max_splits:
+            if bubble_buffer:
+                yield ("text", bubble_buffer)
+                bubble_buffer = ""
+        else:
+            cut = _safe_emit_cut(bubble_buffer)
+            if cut > 0:
+                yield ("text", bubble_buffer[:cut])
+                bubble_buffer = bubble_buffer[cut:]
+
+    # Flush any remaining text after the stream ends.
+    tail = bubble_buffer
+    if tail:
+        # Apply remaining split budget; otherwise everything goes through as text.
+        while splits_emitted < max_splits:
+            m = _SPLIT_PATTERN.search(tail)
+            if not m:
+                break
+            before, after = tail[: m.start()], tail[m.end():]
+            if before.strip():
+                yield ("text", before)
+            yield ("split", "")
+            splits_emitted += 1
+            tail = after
+        if tail.strip():
+            yield ("text", tail)
+
+    # Persist as N separate assistant messages, one per bubble. Honor the cap:
+    # if the model emitted more paragraphs than _MAX_BUBBLES_PER_REPLY, merge
+    # the tail into the last allowed bubble so history matches what was sent.
+    full_reply = "".join(full_buffer).strip()
+    if not full_reply:
+        return
+    raw_bubbles = [b.strip() for b in _SPLIT_PATTERN.split(full_reply) if b.strip()]
+    if len(raw_bubbles) > _MAX_BUBBLES_PER_REPLY:
+        head = raw_bubbles[: _MAX_BUBBLES_PER_REPLY - 1]
+        tail_text = "\n\n".join(raw_bubbles[_MAX_BUBBLES_PER_REPLY - 1 :])
+        bubbles = head + [tail_text]
+    else:
+        bubbles = raw_bubbles
+    for bubble in bubbles:
+        await database.save_message(user_id, character_id, "assistant", bubble)
 
 
 async def generate_opening_message(user_id: str, character_id: str) -> str:

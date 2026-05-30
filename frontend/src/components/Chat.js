@@ -129,20 +129,39 @@ const Chat = () => {
 
       if (response.ok) {
         const data = await response.json();
-        if (data.opening_message) {
-          // Add opening message to chat only if no messages exist
-          setMessages(prev => {
-            if (prev.length === 0) {
-              const openingMessage = {
-                id: Date.now(),
-                text: data.opening_message,
-                sender: 'assistant',
-                timestamp: new Date()
-              };
-              return [openingMessage];
+        // Backend now returns `opening_messages: list[str]` (multi-message
+        // scene-setting cold open). Fall back to `opening_message` for
+        // backwards compat.
+        const openings = Array.isArray(data.opening_messages) && data.opening_messages.length > 0
+          ? data.opening_messages
+          : (data.opening_message ? [data.opening_message] : []);
+
+        if (openings.length > 0) {
+          // Drop each opener as its own bubble, staggered so they feel like
+          // real messages arriving rather than landing all at once.
+          for (let i = 0; i < openings.length; i++) {
+            const text = openings[i];
+            const id = Date.now() + i;
+            // First message lands immediately, subsequent ones wait a random
+            // 1.0–1.5s so the cadence feels human, not metronomic.
+            if (i > 0) {
+              const delay = 1000 + Math.floor(Math.random() * 500);
+              await new Promise(r => setTimeout(r, delay));
             }
-            return prev;
-          });
+            setMessages(prev => {
+              // Don't append if the user already started messaging.
+              if (prev.some(m => m.sender === 'user')) return prev;
+              return [
+                ...prev,
+                {
+                  id,
+                  text,
+                  sender: 'assistant',
+                  timestamp: new Date(),
+                },
+              ];
+            });
+          }
         }
       }
     } catch (error) {
@@ -325,49 +344,72 @@ const Chat = () => {
         // Streaming text response (normal conversation)
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
-        
-        // Create assistant message
-        const assistantMessage = {
-          id: Date.now() + 1,
+
+        // Track the bubble we're currently writing into. We may swap it out
+        // mid-stream if the backend emits a `split` event (multi-message reply).
+        let currentBubbleId = Date.now() + 1;
+        const initialBubble = {
+          id: currentBubbleId,
           text: '',
           sender: 'assistant',
-          timestamp: new Date()
+          timestamp: new Date(),
         };
-        
-        setMessages(prev => [...prev, assistantMessage]);
+        setMessages(prev => [...prev, initialBubble]);
         setIsTyping(false);
-        
+
         let buffer = '';
-        
+
         while (true) {
           const { done, value } = await reader.read();
-          
+
           if (done) break;
-          
+
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split('\n');
           buffer = lines.pop() || ''; // Keep incomplete line in buffer
-          
+
           for (const line of lines) {
             if (line.startsWith('data: ')) {
               try {
                 const data = JSON.parse(line.slice(6));
-                
+
                 if (data.error) {
                   setError(data.error);
                   break;
                 }
-                
+
+                if (data.split) {
+                  // Backend signaled a multi-message split. Wait a random
+                  // 1.0–1.5s so the previous bubble feels like a sent
+                  // message before the next one starts arriving — mimics
+                  // real texting cadence.
+                  const delay = 1000 + Math.floor(Math.random() * 500);
+                  await new Promise(r => setTimeout(r, delay));
+                  const newId = Date.now() + Math.floor(Math.random() * 1000);
+                  currentBubbleId = newId;
+                  setMessages(prev => [
+                    ...prev,
+                    {
+                      id: newId,
+                      text: '',
+                      sender: 'assistant',
+                      timestamp: new Date(),
+                    },
+                  ]);
+                  continue;
+                }
+
                 if (data.text) {
-                  setMessages(prev => 
-                    prev.map(msg => 
-                      msg.id === assistantMessage.id 
+                  const bubbleId = currentBubbleId;
+                  setMessages(prev =>
+                    prev.map(msg =>
+                      msg.id === bubbleId
                         ? { ...msg, text: msg.text + data.text }
                         : msg
                     )
                   );
                 }
-                
+
                 if (data.done) {
                   // Fetch updated metrics after conversation
                   fetchMetrics();
@@ -379,6 +421,11 @@ const Chat = () => {
             }
           }
         }
+
+        // Clean up any empty bubbles that resulted from a trailing split.
+        setMessages(prev =>
+          prev.filter(m => m.sender !== 'assistant' || (m.text && m.text.trim()) || m.image)
+        );
       }
       
     } catch (err) {

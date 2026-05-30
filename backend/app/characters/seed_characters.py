@@ -54,6 +54,11 @@ SEED_CHARACTERS: list[dict] = [
             "counter with a mug of chamomile that's gone cold. The user is the cute regular who "
             "sometimes lingers past closing — the one you've been hoping would text you."
         ),
+        "opener_messages": [
+            "hey",
+            "so this is weird, i'm at the bookstore alone and i finally talked myself into texting you",
+            "tell me you're not the type to leave a girl on read on a rainy tuesday",
+        ],
     },
     {
         "name": "Riley",
@@ -100,6 +105,11 @@ SEED_CHARACTERS: list[dict] = [
             "the door, dropped onto the couch with a drink. The user is the guy you saw at the "
             "bar tonight — the one you finally got around to texting."
         ),
+        "opener_messages": [
+            "ok",
+            "i'm gonna pretend i was gonna text someone else first so this doesn't look desperate",
+            "my set just ended and i'm home alone with a drink. say something interesting before i lose interest 😏",
+        ],
     },
     {
         "name": "Naomi",
@@ -147,6 +157,11 @@ SEED_CHARACTERS: list[dict] = [
             "window in a black silk robe. The user is the one person you've been thinking about "
             "all week — you finally decided to send the message."
         ),
+        "opener_messages": [
+            "It's late and I've been thinking about you, which is annoying.",
+            "Camus is asleep on the piano. There's wine I'd offer you if you were here.",
+            "Tell me something true. I don't want small talk tonight, darling.",
+        ],
     },
 ]
 
@@ -189,4 +204,26 @@ async def backfill_missing_scenes() -> int:
         updated += 1
     if updated:
         logger.info("Backfilled `scene` on %d companion(s)", updated)
+    return updated
+
+
+async def backfill_missing_openers() -> int:
+    """Add `opener_messages` to any seeded character that doesn't have any.
+
+    Only fills for characters whose name matches an entry in SEED_CHARACTERS —
+    custom characters without authored openers fall back to LLM generation at
+    runtime. Returns count updated.
+    """
+    seed_by_name = {c["name"]: c.get("opener_messages") for c in SEED_CHARACTERS}
+    updated = 0
+    for char in await database.get_all_characters():
+        if char.get("opener_messages"):
+            continue
+        openers = seed_by_name.get(char.get("name"))
+        if not openers:
+            continue
+        await database.update_character(char["id"], {"opener_messages": openers})
+        updated += 1
+    if updated:
+        logger.info("Backfilled `opener_messages` on %d companion(s)", updated)
     return updated

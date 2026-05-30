@@ -19,6 +19,7 @@ class CharacterBase(BaseModel):
     nsfw_style: str
     image_prompt_base: str
     scene: Optional[str] = None
+    opener_messages: Optional[list[str]] = None
 
 
 class CharacterCreate(CharacterBase):
@@ -35,6 +36,7 @@ class CharacterUpdate(BaseModel):
     nsfw_style: Optional[str] = None
     image_prompt_base: Optional[str] = None
     scene: Optional[str] = None
+    opener_messages: Optional[list[str]] = None
 
 
 class Character(CharacterBase):
@@ -88,6 +90,9 @@ class ChatImageResponse(BaseModel):
 
 
 class OpeningMessageResponse(BaseModel):
+    # List of opener messages (1 if LLM-generated, multiple if pre-authored).
+    # `opening_message` is kept for backwards-compat — always the first item.
+    opening_messages: list[str]
     opening_message: str
 
 

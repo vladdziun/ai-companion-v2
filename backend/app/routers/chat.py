@@ -88,8 +88,13 @@ async def chat(
     # ----- Text streaming branch -----
     async def event_stream():
         try:
-            async for chunk in llm_service.chat_stream(user_id, char_id, message):
-                yield f"data: {json.dumps({'text': chunk, 'done': False})}\n\n"
+            async for event_type, payload in llm_service.chat_stream(user_id, char_id, message):
+                if event_type == "text":
+                    yield f"data: {json.dumps({'text': payload, 'done': False})}\n\n"
+                elif event_type == "split":
+                    # Close the current assistant bubble; subsequent text events
+                    # belong to a fresh bubble. Frontend listens for `split`.
+                    yield f"data: {json.dumps({'split': True, 'done': False})}\n\n"
             yield f"data: {json.dumps({'text': '', 'done': True})}\n\n"
         except Exception as exc:
             logger.exception("chat_stream failed")

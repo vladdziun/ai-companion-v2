@@ -68,12 +68,26 @@ async def get_messages(
 async def start_conversation(user_id: str, companion_name: str) -> OpeningMessageResponse:
     _, character = await _resolve(user_id, companion_name)
     char_id = character["id"]
-    opening = await llm_service.generate_opening_message(user_id, char_id)
-    opening = opening.strip()
-    if not opening:
-        opening = f"Hey, it's {character['name']}. I'm glad you're here."
-    await database.save_message(user_id, char_id, "assistant", opening)
-    return OpeningMessageResponse(opening_message=opening)
+
+    # Prefer authored opener_messages (multi-message scene-setting cold open).
+    # Fall back to LLM-generated single greeting for characters that don't
+    # have authored openers yet.
+    authored = [m.strip() for m in (character.get("opener_messages") or []) if m and m.strip()]
+    if authored:
+        messages = authored
+    else:
+        single = (await llm_service.generate_opening_message(user_id, char_id)).strip()
+        if not single:
+            single = f"Hey, it's {character['name']}. I'm glad you're here."
+        messages = [single]
+
+    for msg in messages:
+        await database.save_message(user_id, char_id, "assistant", msg)
+
+    return OpeningMessageResponse(
+        opening_messages=messages,
+        opening_message=messages[0],
+    )
 
 
 @router.get(

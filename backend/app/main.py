@@ -8,7 +8,11 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app import database
-from app.characters.seed_characters import backfill_missing_scenes, seed_if_empty
+from app.characters.seed_characters import (
+    backfill_missing_openers,
+    backfill_missing_scenes,
+    seed_if_empty,
+)
 from app.config import settings
 from app.routers import admin, chat, companions, conversations, health, users
 
@@ -27,6 +31,7 @@ async def lifespan(app: FastAPI):
     if inserted:
         logger.info("Seeded %d companion(s) on first run", inserted)
     await backfill_missing_scenes()
+    await backfill_missing_openers()
     logger.info("Default LLM provider: %s", settings.default_provider)
     try:
         yield
