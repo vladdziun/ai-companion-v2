@@ -73,6 +73,7 @@ const Chat = () => {
         created_at: msg.created_at,
         image: msg.image_base64 || null,
         imageSeed: msg.image_seed || null,
+        photoMeta: msg.photo_meta || null,
       }));
       setMessages(prev => [...olderMsgs, ...prev]);
 
@@ -110,6 +111,7 @@ const Chat = () => {
             created_at: msg.created_at,
             image: msg.image_base64 || null,
             imageSeed: msg.image_seed || null,
+            photoMeta: msg.photo_meta || null,
           }));
           setMessages(loadedMessages);
           // History exists — skip greeting, do not re-trigger start-conversation
@@ -411,6 +413,17 @@ const Chat = () => {
                 }
 
                 if (data.done) {
+                  // Attach photo metadata to current bubble if present
+                  if (data.photo_meta) {
+                    const photoId = currentBubbleId;
+                    setMessages(prev =>
+                      prev.map(msg =>
+                        msg.id === photoId
+                          ? { ...msg, photoMeta: data.photo_meta }
+                          : msg
+                      )
+                    );
+                  }
                   // Fetch updated metrics after conversation
                   fetchMetrics();
                   break;
@@ -531,6 +544,14 @@ const Chat = () => {
                     )}
                     <div className="message-bubble">
                       {message.text}
+                      {message.photoMeta && (
+                        <div className="photo-placeholder">
+                          <div className="photo-placeholder-icon">📷</div>
+                          <span className="photo-placeholder-label">
+                            Photo • {message.photoMeta.mood}
+                          </span>
+                        </div>
+                      )}
                     </div>
                     {shouldShowTimestamp(message, messages, index) && (
                       <div className="message-timestamp">

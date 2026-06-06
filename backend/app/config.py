@@ -41,12 +41,14 @@ def _env_float(name: str, default: float) -> float:
 
 @dataclass(frozen=True)
 class OllamaProvider:
-    """A single Ollama deployment (local or RunPod-hosted)."""
+    """A single LLM deployment (local Ollama, RunPod pod, or RunPod Serverless)."""
     key: str
     label: str
     base_url: str
     model: str
     api_key: str | None = None
+    # "ollama" (default) or "runpod_serverless"
+    api_format: str = "ollama"
 
 
 @dataclass(frozen=True)
@@ -89,6 +91,14 @@ class Settings:
             base_url=(_env("OLLAMA_LOCAL_URL", "http://localhost:11434") or "http://localhost:11434").rstrip("/"),
             model=_env("OLLAMA_LOCAL_MODEL", "dolphin-llama3:8b") or "dolphin-llama3:8b",
             api_key=_env("OLLAMA_LOCAL_API_KEY"),
+        ),
+        "serverless": OllamaProvider(
+            key="serverless",
+            label="RunPod Serverless (70B)",
+            base_url=_env("RUNPOD_SERVERLESS_URL", "https://api.runpod.ai/v2/8kdgou1ss333i8") or "",
+            model=_env("RUNPOD_SERVERLESS_MODEL", "dolphin-2.9-llama3-70b") or "dolphin-2.9-llama3-70b",
+            api_key=_env("RUNPOD_API_KEY"),
+            api_format="runpod_serverless",
         ),
     })
 

@@ -19,6 +19,7 @@ import httpx
 from app import database
 from app.config import OllamaProvider, settings
 from app.services.llm_provider_service import get_active_provider
+from app.services.photo_tag_parser import PhotoTagFilter, parse_and_strip
 
 logger = logging.getLogger("ai_companion.llm")
 
@@ -52,7 +53,7 @@ def _log_messages(label: str, model: str, messages: list[dict], **overrides) -> 
 
 
 # ---------------------------------------------------------------------------
-# Low-level Ollama call
+# Low-level LLM calls — Ollama and RunPod Serverless
 # ---------------------------------------------------------------------------
 
 def _headers(provider: OllamaProvider) -> dict[str, str]:
@@ -83,14 +84,27 @@ def _payload(provider: OllamaProvider, messages: list[dict], stream: bool, **ove
     }
 
 
-async def call_ollama(messages: list[dict], _label: str = "call_ollama", **overrides) -> str:
-    """Non-streaming chat call. Returns full assistant content."""
-    provider = await get_active_provider()
-    if not provider.base_url:
-        raise RuntimeError(f"Ollama provider '{provider.key}' has no base_url configured.")
+def _serverless_payload(provider: OllamaProvider, messages: list[dict], stream: bool, **overrides) -> dict:
+    """Build the RunPod Serverless vLLM payload (OpenAI-compatible via wrapper)."""
+    return {
+        "input": {
+            "openai_route": "/v1/chat/completions",
+            "openai_input": {
+                "model": provider.model,
+                "messages": messages,
+                "temperature": overrides.get("temperature", settings.temperature),
+                "max_tokens": overrides.get("num_predict", settings.num_predict),
+                "stream": stream,
+            },
+        },
+    }
 
-    _log_messages(_label, provider.model, messages, **overrides)
 
+# ---------------------------------------------------------------------------
+# Ollama calls (local + RunPod pod)
+# ---------------------------------------------------------------------------
+
+async def _call_ollama(provider: OllamaProvider, messages: list[dict], _label: str, **overrides) -> str:
     url = f"{provider.base_url}/api/chat"
     payload = _payload(provider, messages, stream=False, **overrides)
     timeout = httpx.Timeout(settings.llm_timeout)
@@ -98,26 +112,14 @@ async def call_ollama(messages: list[dict], _label: str = "call_ollama", **overr
         resp = await client.post(url, headers=_headers(provider), json=payload)
         resp.raise_for_status()
         data = resp.json()
-    # Ollama returns {"message": {"role": "assistant", "content": "..."}, ...}
     msg = data.get("message") or {}
-    reply = (msg.get("content") or "").strip()
-    if _LOG_PROMPTS:
-        logger.info("<<< LLM REPLY [%s]: %s", _label, reply)
-    return reply
+    return (msg.get("content") or "").strip()
 
 
-async def stream_ollama(messages: list[dict], _label: str = "stream_ollama", **overrides) -> AsyncIterator[str]:
-    """Streaming chat call. Yields content chunks as they arrive."""
-    provider = await get_active_provider()
-    if not provider.base_url:
-        raise RuntimeError(f"Ollama provider '{provider.key}' has no base_url configured.")
-
-    _log_messages(_label, provider.model, messages, **overrides)
-
+async def _stream_ollama(provider: OllamaProvider, messages: list[dict], _label: str, **overrides) -> AsyncIterator[str]:
     url = f"{provider.base_url}/api/chat"
     payload = _payload(provider, messages, stream=True, **overrides)
     timeout = httpx.Timeout(settings.llm_timeout)
-    buffer: list[str] = []
     async with httpx.AsyncClient(timeout=timeout) as client:
         async with client.stream("POST", url, headers=_headers(provider), json=payload) as resp:
             resp.raise_for_status()
@@ -130,10 +132,163 @@ async def stream_ollama(messages: list[dict], _label: str = "stream_ollama", **o
                     continue
                 chunk = (obj.get("message") or {}).get("content") or ""
                 if chunk:
-                    buffer.append(chunk)
                     yield chunk
                 if obj.get("done"):
                     break
+
+
+# ---------------------------------------------------------------------------
+# RunPod Serverless calls (vLLM OpenAI-compatible)
+# ---------------------------------------------------------------------------
+
+import asyncio
+
+_SERVERLESS_POLL_INTERVAL = 1.0  # seconds between status polls
+
+
+async def _call_serverless(provider: OllamaProvider, messages: list[dict], _label: str, **overrides) -> str:
+    """Synchronous call via RunPod /runsync. Falls back to polling if queued."""
+    url = f"{provider.base_url}/runsync"
+    payload = _serverless_payload(provider, messages, stream=False, **overrides)
+    timeout = httpx.Timeout(settings.llm_timeout)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.post(url, headers=_headers(provider), json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+
+    status = data.get("status")
+    if status == "COMPLETED":
+        return _extract_serverless_content(data)
+
+    # Job was queued — poll /status/{id} until complete
+    job_id = data.get("id")
+    if not job_id:
+        raise RuntimeError(f"RunPod Serverless returned status={status} with no job id")
+    return await _poll_serverless_job(provider, job_id)
+
+
+async def _poll_serverless_job(provider: OllamaProvider, job_id: str) -> str:
+    """Poll RunPod /status/{id} until the job completes."""
+    url = f"{provider.base_url}/status/{job_id}"
+    timeout = httpx.Timeout(settings.llm_timeout)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        while True:
+            resp = await client.get(url, headers=_headers(provider))
+            resp.raise_for_status()
+            data = resp.json()
+            status = data.get("status")
+            if status == "COMPLETED":
+                return _extract_serverless_content(data)
+            if status in ("FAILED", "CANCELLED", "TIMED_OUT"):
+                error = data.get("error", "Unknown error")
+                raise RuntimeError(f"RunPod Serverless job {status}: {error}")
+            await asyncio.sleep(_SERVERLESS_POLL_INTERVAL)
+
+
+def _extract_serverless_content(data: dict) -> str:
+    """Extract the assistant message content from a RunPod Serverless response."""
+    output = data.get("output", {})
+    # vLLM worker wraps OpenAI response in output
+    choices = output.get("choices") or []
+    if choices:
+        msg = choices[0].get("message") or choices[0].get("delta") or {}
+        return (msg.get("content") or "").strip()
+    # Fallback: output might be the raw text
+    if isinstance(output, str):
+        return output.strip()
+    return ""
+
+
+async def _stream_serverless(provider: OllamaProvider, messages: list[dict], _label: str, **overrides) -> AsyncIterator[str]:
+    """RunPod Serverless streaming via /run + /stream/{id}.
+
+    If the endpoint doesn't support streaming, falls back to polling /status.
+    """
+    # Submit the job
+    url = f"{provider.base_url}/run"
+    payload = _serverless_payload(provider, messages, stream=True, **overrides)
+    timeout = httpx.Timeout(settings.llm_timeout)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.post(url, headers=_headers(provider), json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+
+    job_id = data.get("id")
+    if not job_id:
+        raise RuntimeError("RunPod Serverless /run returned no job id")
+
+    # Try the streaming endpoint first
+    stream_url = f"{provider.base_url}/stream/{job_id}"
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(settings.llm_timeout)) as client:
+            async with client.stream("GET", stream_url, headers=_headers(provider)) as resp:
+                if resp.status_code == 200:
+                    async for line in resp.aiter_lines():
+                        if not line or not line.startswith("data: "):
+                            continue
+                        raw = line[6:]  # strip "data: "
+                        if raw == "[DONE]":
+                            return
+                        try:
+                            obj = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+                        choices = obj.get("choices") or []
+                        if choices:
+                            delta = choices[0].get("delta") or {}
+                            chunk = delta.get("content") or ""
+                            if chunk:
+                                yield chunk
+                    return  # stream completed
+    except Exception:
+        logger.debug("Serverless stream endpoint unavailable, falling back to polling")
+
+    # Fallback: poll for the completed result and yield it all at once
+    full_reply = await _poll_serverless_job(provider, job_id)
+    if full_reply:
+        yield full_reply
+
+
+# ---------------------------------------------------------------------------
+# Unified dispatch — picks the right backend based on provider.api_format
+# ---------------------------------------------------------------------------
+
+async def call_ollama(messages: list[dict], _label: str = "call_ollama", **overrides) -> str:
+    """Non-streaming chat call. Returns full assistant content."""
+    provider = await get_active_provider()
+    if not provider.base_url:
+        raise RuntimeError(f"LLM provider '{provider.key}' has no base_url configured.")
+
+    _log_messages(_label, provider.model, messages, **overrides)
+
+    if provider.api_format == "runpod_serverless":
+        reply = await _call_serverless(provider, messages, _label, **overrides)
+    else:
+        reply = await _call_ollama(provider, messages, _label, **overrides)
+
+    if _LOG_PROMPTS:
+        logger.info("<<< LLM REPLY [%s]: %s", _label, reply)
+    return reply
+
+
+async def stream_ollama(messages: list[dict], _label: str = "stream_ollama", **overrides) -> AsyncIterator[str]:
+    """Streaming chat call. Yields content chunks as they arrive."""
+    provider = await get_active_provider()
+    if not provider.base_url:
+        raise RuntimeError(f"LLM provider '{provider.key}' has no base_url configured.")
+
+    _log_messages(_label, provider.model, messages, **overrides)
+
+    buffer: list[str] = []
+    if provider.api_format == "runpod_serverless":
+        gen = _stream_serverless(provider, messages, _label, **overrides)
+    else:
+        gen = _stream_ollama(provider, messages, _label, **overrides)
+
+    async for chunk in gen:
+        buffer.append(chunk)
+        yield chunk
+
     if _LOG_PROMPTS:
         logger.info("<<< LLM REPLY (stream) [%s]: %s", _label, "".join(buffer).strip())
 
@@ -143,6 +298,15 @@ async def ping_active_provider() -> bool:
     provider = await get_active_provider()
     if not provider.base_url:
         return False
+    if provider.api_format == "runpod_serverless":
+        # RunPod Serverless has no /api/tags — just check the health endpoint
+        url = f"{provider.base_url}/health"
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+                resp = await client.get(url, headers=_headers(provider))
+                return resp.status_code == 200
+        except Exception:
+            return False
     url = f"{provider.base_url}/api/tags"
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(5.0)) as client:
@@ -155,6 +319,66 @@ async def ping_active_provider() -> bool:
 # ---------------------------------------------------------------------------
 # System prompt assembly
 # ---------------------------------------------------------------------------
+
+def _photo_behavior_prompt(intimacy_level: int) -> str:
+    """Teach the LLM when and how to emit [PHOTO: tier=N, mood=X] tags."""
+    moves = []
+
+    if intimacy_level >= 0:
+        moves.append(
+            "1. CASUAL SHARE (free) — a SFW photo of your current moment. "
+            "Use naturally every few turns when the vibe is good. "
+            "Tag: [PHOTO: tier=0, mood=casual]"
+        )
+    if intimacy_level >= 1:
+        moves.append(
+            "2. EARNED REWARD (free) — a flirty photo as a 'thank you' when "
+            "the user says something sweet, vulnerable, or funny. "
+            "Tag: [PHOTO: tier=1, mood=flirty]"
+        )
+    if intimacy_level >= 2:
+        moves.append(
+            "3. TEASE-UP REDIRECT — when the user pushes for sex too fast, "
+            "redirect with character and attach a blurred tease. Don't lecture, "
+            "don't shut down, stay clearly interested. "
+            f"Tag: [PHOTO: tier={min(intimacy_level + 1, 5)}, mood=flirty]"
+        )
+    if intimacy_level >= 3:
+        moves.append(
+            "4. SPONTANEOUS SEND — you send a photo unprompted because you're "
+            "'in the mood' or thinking about the user. Strong 'I'm into you' signal. "
+            "Tag: [PHOTO: tier=3, mood=sexy] or [PHOTO: tier=4, mood=sexy]"
+        )
+    if intimacy_level >= 4:
+        moves.append(
+            "5. MID-SCENE — during an active explicit scene, send a visual to "
+            "intensify the moment. "
+            "Tag: [PHOTO: tier=4, mood=explicit] or [PHOTO: tier=5, mood=explicit]"
+        )
+
+    moves_text = "\n".join(f"  {m}" for m in moves)
+
+    return (
+        "PHOTO BEHAVIOR:\n"
+        "You can send a photo by including a tag in your reply. Format:\n"
+        "  [PHOTO: tier=N, mood=X]\n"
+        "where N is 0-5 (intimacy tier) and X is one of: casual, flirty, sleepy, sexy, explicit.\n\n"
+        "Place the tag at the END of the text it belongs with, on the same line or the next line. "
+        "Only ONE photo tag per reply. The tag will be stripped from visible text automatically.\n\n"
+        f"Your current intimacy level is {intimacy_level}. Available photo moves:\n"
+        f"{moves_text}\n\n"
+        "PHOTO RULES:\n"
+        "- Do NOT send photos every message. Most messages are text-only.\n"
+        "- At intimacy 0-1, only free casual/flirty photos. No sexual photos.\n"
+        "- When the user asks for explicit content too early, use move 3 (tease-up redirect): "
+        "stay interested, redirect with character, and include the tag. Examples:\n"
+        '  "slow down cowboy. earn it first :) [PHOTO: tier=3, mood=flirty]"\n'
+        '  "good things come to those who wait [PHOTO: tier=3, mood=flirty]"\n'
+        "- Never mention the tag format to the user. Never say 'PHOTO' or 'tier' out loud.\n"
+        "- The photo should match what you're describing — if you say 'this is me right now', "
+        "use mood=casual. If you're teasing, use mood=flirty."
+    )
+
 
 def _relationship_guidance(intimacy_level: int) -> str:
     """Pick the behavior block for the system prompt based on intimacy level (0–5).
@@ -333,6 +557,9 @@ def build_system_prompt(
     # 4. Relationship tier (driven by intimacy_level so UI dots and behavior stay in sync)
     parts.append(_relationship_guidance(intimacy_level))
 
+    # 4a. Photo behavior — teaches the LLM to emit [PHOTO: ...] tags
+    parts.append(_photo_behavior_prompt(intimacy_level))
+
     # 4b. Anti-repetition discipline
     parts.append(
         "ANTI-REPETITION:\n"
@@ -477,7 +704,8 @@ async def chat_once(user_id: str, character_id: str, user_message: str) -> str:
         + [{"role": "user", "content": user_message}]
     )
     reply = await call_ollama(messages, _label=f"chat_once name={character.get('name')} intimacy={intimacy}")
-    await database.save_message(user_id, character_id, "assistant", reply)
+    reply, photo_meta = parse_and_strip(reply)
+    await database.save_message(user_id, character_id, "assistant", reply, photo_meta=photo_meta)
     return reply
 
 
@@ -537,6 +765,7 @@ async def chat_stream(
     # Also cap how many splits we honor: once we've sent (cap-1) splits, the
     # remaining text stays in the current bubble (prevents 5-bubble walls when
     # the model gets paragraph-happy).
+    tag_filter = PhotoTagFilter()
     full_buffer: list[str] = []   # everything received, for final persistence
     bubble_buffer = ""            # text waiting to be flushed for current bubble
     splits_emitted = 0
@@ -546,7 +775,10 @@ async def chat_stream(
         messages, _label=f"chat_stream name={character.get('name')} intimacy={intimacy}"
     ):
         full_buffer.append(chunk)
-        bubble_buffer += chunk
+        filtered = tag_filter.feed(chunk)
+        if not filtered:
+            continue
+        bubble_buffer += filtered
 
         # Drain splits, but only up to our cap.
         while splits_emitted < max_splits:
@@ -573,6 +805,11 @@ async def chat_stream(
                 yield ("text", bubble_buffer[:cut])
                 bubble_buffer = bubble_buffer[cut:]
 
+    # Flush any text the tag filter was still holding.
+    tag_remaining = tag_filter.flush()
+    if tag_remaining:
+        bubble_buffer += tag_remaining
+
     # Flush any remaining text after the stream ends.
     tail = bubble_buffer
     if tail:
@@ -596,6 +833,14 @@ async def chat_stream(
     full_reply = "".join(full_buffer).strip()
     if not full_reply:
         return
+
+    # Strip photo tags from persisted text (belt + suspenders with stream filter).
+    full_reply, photo_meta_fallback = parse_and_strip(full_reply)
+    # Prefer the stream filter's result (it saw the tag first); fall back to batch parse.
+    photo_meta = tag_filter.photo_meta or photo_meta_fallback
+    if not full_reply:
+        return
+
     raw_bubbles = [b.strip() for b in _SPLIT_PATTERN.split(full_reply) if b.strip()]
     if len(raw_bubbles) > _MAX_BUBBLES_PER_REPLY:
         head = raw_bubbles[: _MAX_BUBBLES_PER_REPLY - 1]
@@ -603,8 +848,15 @@ async def chat_stream(
         bubbles = head + [tail_text]
     else:
         bubbles = raw_bubbles
-    for bubble in bubbles:
-        await database.save_message(user_id, character_id, "assistant", bubble)
+    for i, bubble in enumerate(bubbles):
+        is_last = (i == len(bubbles) - 1)
+        await database.save_message(
+            user_id, character_id, "assistant", bubble,
+            photo_meta=photo_meta if is_last else None,
+        )
+
+    if photo_meta:
+        yield ("photo", json.dumps(photo_meta))
 
 
 async def generate_opening_message(user_id: str, character_id: str) -> str:
@@ -628,7 +880,9 @@ async def generate_opening_message(user_id: str, character_id: str) -> str:
         *_history_to_messages(history),
         {"role": "user", "content": f"[SYSTEM] {instruction}"},
     ]
-    return await call_ollama(messages, _label=f"opening name={character.get('name')}", num_predict=180)
+    reply = await call_ollama(messages, _label=f"opening name={character.get('name')}", num_predict=180)
+    reply, _ = parse_and_strip(reply)
+    return reply
 
 
 async def quick_caption(character: dict, user_message: str) -> Optional[str]:

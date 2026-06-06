@@ -68,6 +68,7 @@ class MessageOut(BaseModel):
     created_at: datetime
     image_base64: Optional[str] = None
     image_seed: Optional[str] = None
+    photo_meta: Optional[dict] = None
 
 
 class HistoryResponse(BaseModel):

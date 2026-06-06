@@ -35,6 +35,7 @@ def _msg_to_out(doc: dict) -> MessageOut:
         created_at=doc["created_at"],
         image_base64=doc.get("image_base64"),
         image_seed=doc.get("image_seed"),
+        photo_meta=doc.get("photo_meta"),
     )
 
 

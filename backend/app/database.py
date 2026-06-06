@@ -136,6 +136,7 @@ async def save_message(
     content: str,
     image_base64: Optional[str] = None,
     image_seed: Optional[str] = None,
+    photo_meta: Optional[dict] = None,
 ) -> dict:
     doc = {
         "id": str(uuid.uuid4()),
@@ -145,6 +146,7 @@ async def save_message(
         "content": content,
         "image_base64": image_base64,
         "image_seed": image_seed,
+        "photo_meta": photo_meta,
         "created_at": _now(),
     }
     await get_db().messages.insert_one(doc)
